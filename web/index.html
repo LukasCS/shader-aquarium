@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shader Aquarium: 12 live shaders written by hand</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 8 8%27%3E%3Crect width=%278%27 height=%278%27 rx=%272%27 fill=%27%230b6b8a%27/%3E%3Ccircle cx=%274%27 cy=%274%27 r=%272%27 fill=%27%23ffd27a%27/%3E%3C/svg%3E">
+<meta name="description" content="Twelve fragment shaders written by hand in GLSL: fog, caustics, lava, a ray-marched scene and more. Every picture is computed live on your graphics card.">
+<style>
+  :root { --bg: #0d1117; --panel: #161b24; --line: #2a3140; --text: #e8ecf3; --dim: #93a0b5; --accent: #ffd27a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, "Segoe UI", sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 22px 16px 50px; }
+  h1 { margin: 0; font-size: 28px; } h1 span { color: var(--accent); }
+  .lead { color: var(--dim); margin: 4px 0 18px; max-width: 70ch; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; padding: 0;
+          color: inherit; font: inherit; text-align: left; cursor: pointer; display: block; width: 100%; }
+  .tile:hover, .tile:focus-visible { border-color: var(--accent); outline: none; }
+  .tile canvas { display: block; width: 100%; aspect-ratio: 16 / 10; background: #000; }
+  .tile b { display: block; padding: 9px 12px 10px; font-weight: 600; }
+  #viewer { position: fixed; inset: 0; background: #05070bf2; display: none; grid-template-columns: minmax(0, 1fr) 420px; }
+  #viewer.open { display: grid; }
+  #stage-wrap { display: flex; align-items: center; justify-content: center; padding: 16px; min-width: 0; }
+  #stage { width: 100%; max-height: calc(100vh - 32px); aspect-ratio: 16 / 10; border-radius: 10px; border: 1px solid var(--line); background: #000; }
+  aside { background: var(--panel); border-left: 1px solid var(--line); padding: 18px; overflow: auto; }
+  aside h2 { margin: 0 0 6px; font-size: 20px; }
+  aside p { color: var(--dim); margin: 0 0 12px; }
+  pre { background: #0b0f15; border: 1px solid var(--line); border-radius: 8px; padding: 12px; overflow: auto; font: 12px/1.5 ui-monospace, Consolas, monospace; color: #cfe3ff; tab-size: 2; }
+  .row { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; align-items: center; }
+  .row button { background: #0b0f15; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; font: inherit; cursor: pointer; }
+  .row button:hover { border-color: var(--dim); }
+  .meta { font: 12px ui-monospace, Consolas, monospace; color: var(--dim); }
+  #error { color: #ff9a8a; white-space: pre-wrap; font: 12px ui-monospace, monospace; }
+  a { color: var(--accent); }
+  @media (max-width: 900px) { #viewer.open { grid-template-columns: 1fr; grid-template-rows: auto 1fr; } aside { border-left: 0; border-top: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Shader <span>Aquarium</span></h1>
+  <p class="lead">Twelve small programs that run on your graphics card. No pictures and no video are loaded:
+    every pixel of every tile is computed again for every frame. Click a tile to see it large, with its code.</p>
+  <div class="grid" id="grid"></div>
+  <p id="error"></p>
+  <p class="lead" style="margin-top:20px">Source: <a href="https://github.com/LukasCS/shader-aquarium">github.com/LukasCS/shader-aquarium</a></p>
+</main>
+
+<div id="viewer" role="dialog" aria-modal="true" aria-labelledby="v-name">
+  <div id="stage-wrap"><canvas id="stage"></canvas></div>
+  <aside>
+    <div class="row">
+      <button id="close">Close (Esc)</button>
+      <button id="prev" aria-label="Previous shader">&larr;</button>
+      <button id="next" aria-label="Next shader">&rarr;</button>
+      <span class="meta" id="v-meta"></span>
+    </div>
+    <h2 id="v-name"></h2>
+    <p id="v-note"></p>
+    <pre id="v-code"></pre>
+  </aside>
+</div>
+
+<script type="module">
+import { COMMON, FOOTER, SHADERS } from "./shaders.js";
+
+const TILE_W = 320, TILE_H = 200;
+const stage = document.getElementById("stage");
+const gl = stage.getContext("webgl2", { antialias: false, preserveDrawingBuffer: true });
+const errorBox = document.getElementById("error");
+if (!gl) {
+  errorBox.textContent = "This browser has no WebGL 2, so the shaders cannot run here.";
+  throw new Error("no webgl2");
+}
+
+// One triangle that covers the whole screen. Every shader draws on it.
+const VERTEX = `#version 300 es
+void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }`;
+
+function compile(type, source) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, source);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const vertex = compile(gl.VERTEX_SHADER, VERTEX);
+gl.bindVertexArray(gl.createVertexArray());
+
+const programs = SHADERS.map(shader => {
+  try {
+    const program = gl.createProgram();
+    gl.attachShader(program, vertex);
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, COMMON + shader.src + FOOTER));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+    return { program, res: gl.getUniformLocation(program, "uRes"), time: gl.getUniformLocation(program, "uTime"),
+             mouse: gl.getUniformLocation(program, "uMouse"), ok: true };
+  } catch (e) {
+    errorBox.textContent += `${shader.name}: ${e.message}\n`;
+    return { ok: false, error: e.message };
+  }
+});
+
+function draw(index, width, height, seconds, mouse) {
+  const p = programs[index];
+  if (!p.ok) return;
+  if (stage.width !== width || stage.height !== height) { stage.width = width; stage.height = height; }
+  gl.viewport(0, 0, width, height);
+  gl.useProgram(p.program);
+  gl.uniform2f(p.res, width, height);
+  gl.uniform1f(p.time, seconds);
+  gl.uniform2f(p.mouse, mouse[0], mouse[1]);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+// The tiles are plain 2D canvases. One WebGL canvas draws each shader small and the result is copied into
+// its tile, because a browser allows only a few WebGL canvases on one page.
+const grid = document.getElementById("grid");
+const tiles = SHADERS.map((shader, i) => {
+  const button = document.createElement("button");
+  button.className = "tile";
+  const canvas = document.createElement("canvas");
+  canvas.width = TILE_W; canvas.height = TILE_H;
+  const label = document.createElement("b");
+  label.textContent = `${String(i + 1).padStart(2, "0")}  ${shader.name}`;
+  button.append(canvas, label);
+  button.onclick = () => open(i);
+  grid.append(button);
+  return { button, ctx: canvas.getContext("2d"), visible: true };
+});
+const watcher = new IntersectionObserver(entries => {
+  for (const e of entries) tiles.find(t => t.button === e.target).visible = e.isIntersecting;
+});
+tiles.forEach(t => watcher.observe(t.button));
+
+const viewer = document.getElementById("viewer");
+let current = -1, mouse = [0, 0];
+
+function open(i) {
+  current = (i + SHADERS.length) % SHADERS.length;
+  viewer.classList.add("open");
+  document.getElementById("v-name").textContent = SHADERS[current].name;
+  document.getElementById("v-note").textContent = SHADERS[current].note;
+  document.getElementById("v-code").textContent = SHADERS[current].src.trim();
+  history.replaceState(null, "", "#" + (current + 1));
+  document.getElementById("close").focus();
+}
+function close() {
+  current = -1;
+  viewer.classList.remove("open");
+  history.replaceState(null, "", location.pathname);
+}
+document.getElementById("close").onclick = close;
+document.getElementById("prev").onclick = () => open(current - 1);
+document.getElementById("next").onclick = () => open(current + 1);
+addEventListener("keydown", e => {
+  if (current < 0) return;
+  if (e.key === "Escape") close();
+  if (e.key === "ArrowLeft") open(current - 1);
+  if (e.key === "ArrowRight") open(current + 1);
+});
+stage.addEventListener("pointermove", e => {
+  const r = stage.getBoundingClientRect();
+  mouse = [((e.clientX - r.left) / r.width * 2 - 1) * r.width / r.height, 1 - (e.clientY - r.top) / r.height * 2];
+});
+
+let frames = 0, since = performance.now(), turn = 0;
+const meta = document.getElementById("v-meta");
+function frame(now) {
+  const seconds = now / 1000;
+  if (current >= 0) {
+    // Large view: the WebGL canvas itself is on the screen, at the size of its box.
+    const r = stage.getBoundingClientRect();
+    const scale = Math.min(devicePixelRatio || 1, 2);
+    draw(current, Math.max(2, Math.round(r.width * scale)), Math.max(2, Math.round(r.height * scale)), seconds, mouse);
+    frames++;
+    if (now - since >= 500) {
+      meta.textContent = `${Math.round(frames * 1000 / (now - since))} frames/s  ${stage.width}x${stage.height}`;
+      frames = 0; since = now;
+    }
+  } else {
+    // Gallery: half of the visible tiles are drawn in each frame, in turns, so 12 shaders stay smooth.
+    turn ^= 1;
+    tiles.forEach((tile, i) => {
+      if (!tile.visible || (i & 1) !== turn) return;
+      draw(i, TILE_W, TILE_H, seconds, [0, 0]);
+      tile.ctx.drawImage(stage, 0, 0);
+    });
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+const wanted = Number(location.hash.slice(1));
+if (wanted >= 1 && wanted <= SHADERS.length) open(wanted - 1);
+
+// For tests: which shaders compiled.
+window.aquarium = { programs: programs.map((p, i) => ({ name: SHADERS[i].name, ok: p.ok, error: p.error || null })) };
+</script>
+</body>
+</html>
